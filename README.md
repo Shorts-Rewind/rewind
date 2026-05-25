@@ -107,7 +107,7 @@ the templates bucket:
 
 ```bash
 python scripts/upload_templates.py \
-  --bucket rewind-templates-$(aws sts get-caller-identity --query Account --output text) \
+  --bucket projectjames-templates \
   /path/to/your/template/videos/
 ```
 

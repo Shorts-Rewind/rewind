@@ -22,7 +22,7 @@ export class RewindStack extends cdk.Stack {
 
     // Template videos — objects are uploaded with ONEZONE_IA storage class (see upload_templates.py)
     const templatesBucket = new s3.Bucket(this, "TemplatesBucket", {
-      bucketName: `rewind-templates-${this.account}`,
+      bucketName: "projectjames-templates",
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
       versioned: false,
@@ -32,7 +32,7 @@ export class RewindStack extends cdk.Stack {
 
     // Output videos — auto-delete after 1 day
     const outputsBucket = new s3.Bucket(this, "OutputsBucket", {
-      bucketName: `rewind-outputs-${this.account}`,
+      bucketName: "projectjames-outputs",
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
       versioned: false,
