@@ -9,6 +9,20 @@ import google.generativeai as genai
 ssm = boto3.client("ssm")
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
+
+_gemini_model = None
+
+
+def _get_model():
+    global _gemini_model
+    if _gemini_model is None:
+        api_key = get_ssm_parameter(os.environ["SSM_GEMINI_KEY"])
+        genai.configure(api_key=api_key)
+        _gemini_model = genai.GenerativeModel(
+            model_name=GEMINI_MODEL,
+            generation_config={"response_mime_type": "application/json"},
+        )
+    return _gemini_model
 TARGET_WORDS = 120  # ~48 seconds at 150 wpm; hard limit in voiceover lambda is 57s
 
 AITA_ACRONYMS = {
@@ -81,12 +95,7 @@ def handler(event, context):
     title = event["title"]
     body = event["body"]
 
-    api_key = get_ssm_parameter(os.environ["SSM_GEMINI_KEY"])
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel(
-        model_name=GEMINI_MODEL,
-        generation_config={"response_mime_type": "application/json"},
-    )
+    model = _get_model()
 
     acronym_list = "; ".join(f"{k} → {v}" for k, v in AITA_ACRONYMS.items())
     prompt = PROMPT_TEMPLATE.format(
@@ -96,10 +105,18 @@ def handler(event, context):
         body=body,
     )
 
+    print(f"text_processing: calling Gemini for post_id={post_id}")
     response = model.generate_content(prompt)
-    result = json.loads(response.text)
+
+    try:
+        result = json.loads(response.text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Gemini returned invalid JSON: {exc}\nRaw response: {response.text[:500]}"
+        ) from exc
 
     _validate(result)
+    print(f"text_processing: Gemini response validated for post_id={post_id}")
 
     return {
         "post_id": post_id,
@@ -116,8 +133,11 @@ def _validate(result: dict) -> None:
     missing = required - result.keys()
     if missing:
         raise ValueError(f"Gemini response missing fields: {missing}")
-    if not isinstance(result["tags"], list):
-        raise ValueError("tags must be a list")
+    for field in ("cleaned_text", "yt_title", "description"):
+        if not isinstance(result[field], str) or not result[field].strip():
+            raise ValueError(f"Gemini response field '{field}' must be a non-empty string")
+    if not isinstance(result["tags"], list) or not result["tags"]:
+        raise ValueError("tags must be a non-empty list")
 
 
 @lru_cache(maxsize=None)

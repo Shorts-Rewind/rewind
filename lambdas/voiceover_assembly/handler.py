@@ -33,6 +33,8 @@ DYNAMODB_TABLE = os.environ["DYNAMODB_TABLE"]
 SSM_ELEVENLABS_KEY = os.environ["SSM_ELEVENLABS_KEY"]
 SSM_GROQ_KEY = os.environ["SSM_GROQ_KEY"]
 
+table = dynamodb.Table(DYNAMODB_TABLE)
+
 ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "IKne3meq5aSn9XLyUdCD")  # Charlie
 ELEVENLABS_MODEL = os.environ.get("ELEVENLABS_MODEL", "eleven_flash_v2_5")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "whisper-large-v3-turbo")
@@ -68,65 +70,83 @@ def handler(event, context):
     template_path = Path("/tmp/template.mp4")
     output_path = Path("/tmp/output.mp4")
 
-    # Step 1 — TTS
-    generate_tts(cleaned_text, audio_path)
+    try:
+        # Step 1 — TTS
+        print(f"voiceover_assembly: generating TTS for post_id={post_id}")
+        generate_tts(cleaned_text, audio_path)
 
-    # Step 2 — Transcription with word timestamps
-    words, duration = transcribe(audio_path)
+        # Step 2 — Transcription with word timestamps
+        words, duration = transcribe(audio_path)
+        print(f"voiceover_assembly: transcribed {len(words)} words, duration={duration:.2f}s")
 
-    # Step 3 — Duration gate
-    if duration > MAX_AUDIO_DURATION:
-        _mark_dynamodb(post_id, "too_long")
-        raise AudioTooLongError(
-            f"Audio duration {duration:.1f}s exceeds limit of {MAX_AUDIO_DURATION}s"
+        # Step 3 — Duration gate
+        if duration > MAX_AUDIO_DURATION:
+            _mark_dynamodb(post_id, "too_long")
+            raise AudioTooLongError(
+                f"Audio duration {duration:.1f}s exceeds limit of {MAX_AUDIO_DURATION}s"
+            )
+
+        # Step 4 — ASS subtitles
+        generate_ass(words, duration, subs_path)
+
+        # Step 5 — Template video
+        print("voiceover_assembly: downloading template")
+        download_template(template_path)
+
+        # Step 6 — FFmpeg
+        print("voiceover_assembly: running FFmpeg")
+        assemble_video(
+            template_path=template_path,
+            audio_path=audio_path,
+            subs_path=subs_path,
+            output_path=output_path,
+            duration=duration,
+            brand_text="bestmaye",
+            title_text=yt_title,
         )
 
-    # Step 4 — ASS subtitles
-    generate_ass(words, duration, subs_path)
+        # Step 7 — Upload to S3
+        s3_video_key = f"outputs/{post_id}/video.mp4"
+        s3_meta_key = f"outputs/{post_id}/metadata.json"
 
-    # Step 5 — Template video
-    download_template(template_path)
+        try:
+            print(f"voiceover_assembly: uploading video to s3://{OUTPUTS_BUCKET}/{s3_video_key}")
+            s3.upload_file(str(output_path), OUTPUTS_BUCKET, s3_video_key)
 
-    # Step 6 — FFmpeg
-    assemble_video(
-        template_path=template_path,
-        audio_path=audio_path,
-        subs_path=subs_path,
-        output_path=output_path,
-        duration=duration,
-        brand_text="bestmaye",
-        title_text=yt_title,
-    )
+            metadata = {
+                "post_id": post_id,
+                "yt_title": yt_title,
+                "description": description,
+                "tags": tags,
+                "duration": duration,
+                "created_at": int(time.time()),
+            }
+            s3.put_object(
+                Bucket=OUTPUTS_BUCKET,
+                Key=s3_meta_key,
+                Body=json.dumps(metadata),
+                ContentType="application/json",
+            )
+        except Exception as exc:
+            _mark_dynamodb(post_id, "error")
+            raise RuntimeError(f"S3 upload failed for post_id={post_id}: {exc}") from exc
 
-    # Step 7 — Upload to S3
-    s3_video_key = f"outputs/{post_id}/video.mp4"
-    s3_meta_key = f"outputs/{post_id}/metadata.json"
+        print(f"voiceover_assembly: done for post_id={post_id}")
+        return {
+            "post_id": post_id,
+            "s3_video_key": s3_video_key,
+            "s3_metadata_key": s3_meta_key,
+            "yt_title": yt_title,
+            "description": description,
+            "tags": tags,
+        }
 
-    s3.upload_file(str(output_path), OUTPUTS_BUCKET, s3_video_key)
-
-    metadata = {
-        "post_id": post_id,
-        "yt_title": yt_title,
-        "description": description,
-        "tags": tags,
-        "duration": duration,
-        "created_at": int(time.time()),
-    }
-    s3.put_object(
-        Bucket=OUTPUTS_BUCKET,
-        Key=s3_meta_key,
-        Body=json.dumps(metadata),
-        ContentType="application/json",
-    )
-
-    return {
-        "post_id": post_id,
-        "s3_video_key": s3_video_key,
-        "s3_metadata_key": s3_meta_key,
-        "yt_title": yt_title,
-        "description": description,
-        "tags": tags,
-    }
+    finally:
+        for path in (audio_path, subs_path, template_path, output_path):
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -218,11 +238,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 def _fmt_time(secs: float) -> str:
     """Seconds → ASS timestamp  H:MM:SS.cc"""
-    h = int(secs // 3600)
-    m = int((secs % 3600) // 60)
-    s = secs % 60
-    cs = int(round((s % 1) * 100))
-    s = int(s)
+    total_cs = int(round(secs * 100))
+    h = total_cs // 360000
+    total_cs %= 360000
+    m = total_cs // 6000
+    total_cs %= 6000
+    s = total_cs // 100
+    cs = total_cs % 100
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
@@ -386,7 +408,6 @@ def assemble_video(
 # ---------------------------------------------------------------------------
 
 def _mark_dynamodb(post_id: str, status: str) -> None:
-    table = dynamodb.Table(DYNAMODB_TABLE)
     table.update_item(
         Key={"post_id": post_id},
         UpdateExpression="SET #s = :s, updated_at = :t",

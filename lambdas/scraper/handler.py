@@ -24,13 +24,16 @@ MIN_SCORE = 500
 
 def handler(event, context):
     candidates = scrape_listing()
+    print(f"scraper: {len(candidates)} candidate(s) found")
     for post in candidates:
         post_id = hashlib.sha256(post["url"].encode()).hexdigest()[:20]
         if try_claim(post_id, post):
             post["post_id"] = post_id
+            print(f"scraper: claimed post_id={post_id} score={post['score']} url={post['url']}")
             return {"posts": [post]}
+        print(f"scraper: skipped post_id={post_id} (already claimed)")
 
-    # No unprocessed post found this run — not an error, Step Functions handles empty map
+    print("scraper: no unclaimed post found this run")
     return {"posts": []}
 
 
@@ -100,7 +103,8 @@ def fetch_body(url: str) -> str | None:
         paragraphs = container.find_all("p")
         text = "\n\n".join(p.get_text(strip=True) for p in paragraphs if p.get_text(strip=True))
         return text or None
-    except Exception:
+    except Exception as exc:
+        print(f"fetch_body error for {url}: {exc}")
         return None
 
 

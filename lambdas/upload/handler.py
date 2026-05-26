@@ -17,6 +17,7 @@ from pathlib import Path
 import boto3
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
 ssm_client = boto3.client("ssm")
@@ -32,6 +33,8 @@ SSM_YT_REFRESH_TOKEN = os.environ["SSM_YT_REFRESH_TOKEN"]
 YOUTUBE_CATEGORY_ENTERTAINMENT = "24"
 SHORTS_TAG = "Shorts"
 
+table = dynamodb.Table(DYNAMODB_TABLE)
+
 
 def handler(event, context):
     post_id = event["post_id"]
@@ -42,24 +45,31 @@ def handler(event, context):
     tags = event["tags"]
 
     video_path = Path("/tmp/video.mp4")
-    meta_path = Path("/tmp/metadata.json")
 
-    # Download assets
+    # Download video
+    print(f"upload: downloading s3://{OUTPUTS_BUCKET}/{s3_video_key}")
     s3.download_file(OUTPUTS_BUCKET, s3_video_key, str(video_path))
-    s3.download_file(OUTPUTS_BUCKET, s3_meta_key, str(meta_path))
 
     # Build YouTube client
     youtube = _build_youtube_client()
 
-    # Construct upload body
-    all_tags = list(dict.fromkeys([SHORTS_TAG, "AITA", "Reddit"] + tags))  # deduplicate, Shorts first
+    # Deduplicate tags; trim to 500 total characters (YouTube limit)
+    deduped = list(dict.fromkeys([SHORTS_TAG, "AITA", "Reddit"] + tags))
+    all_tags: list[str] = []
+    char_count = 0
+    for tag in deduped:
+        if char_count + len(tag) > 500:
+            break
+        all_tags.append(tag)
+        char_count += len(tag)
+
     shorts_description = f"{description}\n\n#{SHORTS_TAG}"
 
     body = {
         "snippet": {
             "title": yt_title[:100],  # YouTube title limit
             "description": shorts_description[:5000],
-            "tags": all_tags[:500],   # YouTube tags list limit
+            "tags": all_tags,
             "categoryId": YOUTUBE_CATEGORY_ENTERTAINMENT,
             "defaultLanguage": "en",
         },
@@ -79,18 +89,30 @@ def handler(event, context):
 
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
-    youtube_id = None
+    print(f"upload: uploading to YouTube for post_id={post_id}")
     response = None
-    while response is None:
-        _, response = request.next_chunk()
+    max_retries = 3
+    for attempt in range(1, max_retries + 1):
+        try:
+            while response is None:
+                _, response = request.next_chunk()
+        except HttpError as exc:
+            if attempt == max_retries:
+                raise
+            wait = 2 ** attempt
+            print(f"upload: YouTube chunk error (attempt {attempt}/{max_retries}), retrying in {wait}s: {exc}")
+            time.sleep(wait)
+            response = None
 
     youtube_id = response["id"]
+    print(f"upload: YouTube upload complete, youtube_id={youtube_id}")
+
+    # Mark DynamoDB before deleting S3 — a leftover S3 file is harmless (lifecycle expires it);
+    # a stuck 'processing' record would block future runs for this post.
+    _mark_uploaded(post_id, youtube_id)
 
     # Cleanup S3 video (metadata kept for audit trail until lifecycle expiry)
     s3.delete_object(Bucket=OUTPUTS_BUCKET, Key=s3_video_key)
-
-    # Mark DynamoDB
-    _mark_uploaded(post_id, youtube_id)
 
     return {
         "post_id": post_id,
@@ -118,7 +140,6 @@ def _build_youtube_client():
 
 
 def _mark_uploaded(post_id: str, youtube_id: str) -> None:
-    table = dynamodb.Table(DYNAMODB_TABLE)
     table.update_item(
         Key={"post_id": post_id},
         UpdateExpression="SET #s = :s, youtube_id = :yt, uploaded_at = :t",
